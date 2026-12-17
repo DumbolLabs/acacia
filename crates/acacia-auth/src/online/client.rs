@@ -66,8 +66,10 @@ impl AuthClient {
     }
 
     /// Brings `state` up to date (refreshing only expired tokens) and returns credentials bound
-    /// to `client_key`: MSA → device token → SISU → XSTS (multiplayer + PlayFab RPs) → Mojang
-    /// chain, PlayFab → session/start → multiplayer token.
+    /// to `client_key`: MSA → device token → SISU → PlayFab → session/start → multiplayer token.
+    /// The login is token-only, as the vanilla client's: no legacy Mojang chain is requested (its
+    /// endpoint answers 401 to a live Android-titled account, 2026-12-17); the player's xuid and
+    /// gamertag come from the token's `xid` and `xname`.
     pub async fn credentials_with(
         &self,
         state: &mut CachedTokens,
@@ -81,23 +83,17 @@ impl AuthClient {
             return Ok(c.credentials.clone());
         }
 
-        let (key, _, sisu) = self.xbox_session(state).await?;
+        self.xbox_session(state).await?;
         let env = self.environment().await?;
-        let (mp_rp, _) = self.relying_parties(&key, &sisu.authorization, &env).await;
-        let mp_xsts = self.xsts_with(state, &mp_rp).await?;
-
-        let chain =
-            minecraft::mojang_chain(&self.http, &mp_xsts, &client_pub, &self.cfg.game_version).await?;
-        let identity = chain_identity(&chain)?;
-
         let playfab = self.playfab_with(state).await?;
         let service = self.service_token_with(state).await?;
         let (mp_token, mp_valid_until) =
             minecraft::multiplayer_token(&self.http, &env, &service, &client_pub).await?;
+        let identity = token_identity(&mp_token)?;
 
         let creds = LoginCredentials {
-            expires_at: identity.chain_expiry.min(mp_valid_until),
-            chain,
+            expires_at: identity.expiry.min(mp_valid_until),
+            chain: Vec::new(),
             multiplayer_token: Some(mp_token),
             xuid: identity.xuid,
             display_name: identity.display_name,
@@ -236,36 +232,31 @@ impl AuthClient {
     }
 }
 
-struct ChainIdentity {
+struct TokenIdentity {
     xuid: String,
     display_name: String,
     identity: String,
-    chain_expiry: i64,
+    expiry: i64,
 }
 
-/// Reads `extraData` and the earliest `exp` from the Mojang chain (unverified: it came straight
-/// from Mojang over TLS; servers do the verification).
-fn chain_identity(chain: &[String]) -> Result<ChainIdentity> {
-    let mut extra: Option<Value> = None;
-    let mut expiry = i64::MAX;
-    for token in chain {
-        let claims = jwt::decode(token)?.claims;
-        if let Some(exp) = claims.get("exp").and_then(Value::as_i64) {
-            expiry = expiry.min(exp);
-        }
-        if let Some(e) = claims.get("extraData") {
-            extra = Some(e.clone());
-        }
+/// The player in a multiplayer token (unverified: it came straight from the authorization
+/// service over TLS; servers verify it): `xid`, `xname` and `exp`, the identity derived from the
+/// xuid as servers derive it.
+fn token_identity(token: &str) -> Result<TokenIdentity> {
+    let claims = jwt::decode(token)?.claims;
+    let field = |k: &str| claims.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
+    let (xuid, display_name) = (field("xid"), field("xname"));
+    if xuid.is_empty() || display_name.is_empty() {
+        let keys: Vec<&str> = claims.as_object().map(|o| o.keys().map(String::as_str).collect()).unwrap_or_default();
+        return Err(Error::Protocol {
+            endpoint: "multiplayer/session/start".into(),
+            reason: format!("the token has no xid or xname (claims: {})", keys.join(", ")),
+        });
     }
-    let extra = extra.ok_or_else(|| Error::Protocol {
-        endpoint: ep::MOJANG_CHAIN.into(),
-        reason: "chain has no extraData".into(),
-    })?;
-    let field = |k: &str| extra.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
-    Ok(ChainIdentity {
-        xuid: field("XUID"),
-        display_name: field("displayName"),
-        identity: field("identity"),
-        chain_expiry: expiry,
+    Ok(TokenIdentity {
+        identity: crate::login::xuid_identity(&xuid).to_string(),
+        expiry: claims.get("exp").and_then(Value::as_i64).unwrap_or(i64::MAX),
+        xuid,
+        display_name,
     })
 }

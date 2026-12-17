@@ -80,7 +80,6 @@ pub(crate) mod endpoints {
     pub const SISU_AUTHORIZE: &str = "https://sisu.xboxlive.com/authorize";
     pub const XSTS_AUTHORIZE: &str = "https://xsts.auth.xboxlive.com/xsts/authorize";
     pub const NSAL_TITLES: &str = "https://title.mgt.xboxlive.com/titles";
-    pub const MOJANG_CHAIN: &str = "https://multiplayer.minecraft.net/authentication";
     pub const DISCOVERY: &str =
         "https://client.discovery.minecraft-services.net/api/v1.0/discovery/MinecraftPE/builds";
 

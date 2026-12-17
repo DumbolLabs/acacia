@@ -81,30 +81,6 @@ pub(crate) async fn discover(http: &Http, game_version: &str) -> Result<Discover
     Ok(Discovery { auth: serde_json::from_value(env)?, signaling, qos_beacons })
 }
 
-/// `POST multiplayer.minecraft.net/authentication` → the 2-JWT Mojang chain bound to
-/// `identity_public_key` (client key SPKI, base64). No `Signature` header, like the game.
-pub(crate) async fn mojang_chain(
-    http: &Http,
-    xsts: &XboxToken,
-    identity_public_key: &str,
-    game_version: &str,
-) -> Result<Vec<String>> {
-    #[derive(Deserialize)]
-    struct Chain {
-        chain: Vec<String>,
-    }
-    let req = http
-        .client
-        .post(ep::MOJANG_CHAIN)
-        .header("User-Agent", "MCPE/Android")
-        .header("Client-Version", game_version)
-        .header("Content-Type", "application/json")
-        .header("Authorization", xsts.authorization())
-        .body(json!({ "identityPublicKey": identity_public_key }).to_string());
-    let c: Chain = http.json(req, ep::MOJANG_CHAIN).await?;
-    Ok(c.chain)
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PlayFabSession {
     pub session_ticket: String,
