@@ -12,8 +12,14 @@ use crate::wire::{connected as c, offline as o, WireError};
 
 const OFFLINE_RETRY: Duration = Duration::from_millis(500);
 const ATTEMPTS_PER_MTU: u8 = 4;
+/// Unconnected pings before the handshake goes ahead without a pong.
+const PING_ATTEMPTS: u8 = 3;
 
 enum State {
+    /// An unconnected ping from this socket first, as the game pings a server before joining it:
+    /// DDoS filters in front of big servers (DonutSMP, 2026-12-17) answer OpenConnectionRequest1
+    /// only from an address and port that pinged them just before.
+    Ping { attempts: u8, next: Instant },
     Open1 { mtu_idx: usize, attempts: u8, next: Instant },
     Open2 { cookie: Option<u32>, attempts: u8, next: Instant },
     Handshaking(Conn),
@@ -41,7 +47,7 @@ impl Client {
             server,
             epoch: now,
             started: now,
-            state: State::Open1 { mtu_idx: 0, attempts: 0, next: now },
+            state: State::Ping { attempts: 0, next: now },
             mtu,
             outbox: VecDeque::new(),
             events: VecDeque::new(),
@@ -123,7 +129,7 @@ impl Client {
 
     pub fn poll_timeout(&self) -> Option<Instant> {
         match &self.state {
-            State::Open1 { next, .. } | State::Open2 { next, .. } => Some(*next),
+            State::Ping { next, .. } | State::Open1 { next, .. } | State::Open2 { next, .. } => Some(*next),
             State::Handshaking(conn) | State::Connected(conn) => Some(conn.poll_timeout()),
             State::Closed => None,
         }
@@ -133,7 +139,21 @@ impl Client {
         if !self.is_closed() && now >= self.started + self.cfg.connect_timeout && !self.is_connected() {
             return self.fail(DisconnectReason::ConnectTimeout);
         }
+        if let State::Ping { attempts, .. } = self.state
+            && attempts >= PING_ATTEMPTS
+        {
+            // No pong: a server that doesn't answer pings may still take the handshake.
+            self.state = State::Open1 { mtu_idx: 0, attempts: 0, next: now };
+        }
         match &mut self.state {
+            State::Ping { attempts, next } if now >= *next => {
+                *attempts += 1;
+                *next = now + OFFLINE_RETRY;
+                let time = i64::try_from(now.duration_since(self.epoch).as_millis()).unwrap_or(i64::MAX);
+                let mut buf = BytesMut::with_capacity(33);
+                o::unconnected_ping(&mut buf, time, self.cfg.guid);
+                self.outbox.push_back(buf.freeze());
+            }
             State::Open1 { mtu_idx, attempts, next } if now >= *next => {
                 if *attempts >= ATTEMPTS_PER_MTU && *mtu_idx + 1 < self.cfg.mtu_sizes.len() {
                     *mtu_idx += 1;
@@ -184,6 +204,11 @@ impl Client {
             o::ID_NO_FREE_INCOMING_CONNECTIONS => DisconnectReason::ServerFull,
             o::ID_CONNECTION_BANNED => DisconnectReason::Banned,
             o::ID_IP_RECENTLY_CONNECTED => DisconnectReason::RecentlyConnected,
+            o::ID_UNCONNECTED_PONG if matches!(self.state, State::Ping { .. }) => {
+                self.state = State::Open1 { mtu_idx: 0, attempts: 0, next: now };
+                self.handle_timeout(now);
+                return Ok(());
+            }
             o::ID_OPEN_CONNECTION_REPLY_1 if matches!(self.state, State::Open1 { .. }) => {
                 let reply = o::parse_reply_1(data)?;
                 self.mtu = self.mtu.min(reply.mtu);
